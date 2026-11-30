@@ -15,6 +15,69 @@ while [ $# -gt 0 ]; do
 done
 SUB="${ARGS[0]:-}"
 case "$SUB" in
+  daemon)
+    echo "$ORIG" >> /tmp/signal-cli-daemon-starts.txt
+    exec python3 - "$0" <<'PY'
+import json
+import os
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+signal_cli = sys.argv[1]
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if request["method"] == "listGroups":
+            result = [
+                {"id": "XS8KGw==", "name": "Home"},
+                {"id": "T3RoZXI=", "name": "Friends"},
+            ]
+        elif request["method"] == "send":
+            with open("/tmp/send-log.txt", "a") as log:
+                log.write("CALL: " + json.dumps(request, separators=(",", ":")) + "\n")
+            result = {"timestamp": 1}
+        else:
+            self.send_error(400)
+            return
+        body = json.dumps({"jsonrpc": "2.0", "result": result, "id": request.get("id")}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for _ in range(4):
+            output = subprocess.run([signal_cli, "receive"], capture_output=True, text=True, env=os.environ).stdout
+            try:
+                messages = json.loads(output)
+                if not isinstance(messages, list):
+                    messages = [messages]
+            except json.JSONDecodeError:
+                messages = []
+                for line in output.splitlines():
+                    try:
+                        messages.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+            for message in messages:
+                event = "event: receive\ndata: " + json.dumps(message, separators=(",", ":")) + "\n\n"
+                self.wfile.write(event.encode())
+                self.wfile.flush()
+        self.close_connection = True
+
+    def log_message(self, *_):
+        pass
+
+ThreadingHTTPServer(("127.0.0.1", 8080), Handler).serve_forever()
+PY
+    ;;
   receive)
     if [ ! -e /tmp/receive-done ]; then
       touch /tmp/receive-done

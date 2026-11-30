@@ -9,6 +9,7 @@
 
 let
   stub = name: pkgs.writeShellScriptBin name (builtins.readFile ./stubs/${name}.sh);
+  signalCliStub = stub "signal-cli";
   ffprobe = pkgs.writeShellScriptBin "ffprobe" ''
     input="''${@: -1}"
     if [[ "$input" == *voice-long* || "$input" == *voice-a-id* ]]; then echo 121; else echo 30; fi
@@ -22,7 +23,7 @@ let
   # The module still bakes `pkgs.ffmpeg` into its wrapper PATH, so hand it a
   # pkgs built with the stubs via a nixpkgs overlay (a plain `nixpkgs.overlays`
   # on the node never reaches the module's pkgs argument). signal-cli and
-  # whisper-cpp are injected through the module's *Package options instead.
+  # whisper-cpp are injected through their package options.
   stubPkgs = import pkgs.path {
     inherit (pkgs) system;
     config = { };
@@ -49,7 +50,7 @@ pkgs.testers.runNixOSTest {
       transcribeOwnMessages = true;
       modelName = "tiny_en";
       whisperPackage = stub "whisper-cli";
-      signalCliPackage = stub "signal-cli";
+      signalCliPackage = signalCliStub;
       secrets = {
         accountsFile = pkgs.writeText "accounts.json" ''
           {
@@ -76,6 +77,8 @@ pkgs.testers.runNixOSTest {
       };
     };
 
+    systemd.services.signal-whisper-signal-cli.path = [ pkgs.python3 ];
+
     system.stateVersion = "24.05";
   };
 
@@ -85,6 +88,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("test -f '${modelPath}'")
     machine.succeed("grep -Fq 'SIGNAL_WHISPER_MODEL=${modelPath}' /etc/systemd/system/signal-whisper.service")
     machine.succeed("grep -Fq 'SIGNAL_WHISPER_TRANSCRIBE_OWN_MESSAGES=1' /etc/systemd/system/signal-whisper.service")
+    machine.succeed("grep -Fq 'daemon --http=127.0.0.1:8080' /etc/systemd/system/signal-whisper-signal-cli.service")
 
     # preStart must have installed the secrets into the service data dir
     machine.wait_until_succeeds(
@@ -97,8 +101,8 @@ pkgs.testers.runNixOSTest {
     # Own messages are included here because the option is enabled; outside
     # the selected group they use the same limits as messages from others.
     machine.wait_until_succeeds("grep -q 'hallo welt' /tmp/send-log.txt")
-    machine.succeed("grep -q -- '--notify-self' /tmp/send-log.txt")
-    machine.succeed("grep -q -- '-g XS8KGw==' /tmp/send-log.txt")
+    machine.succeed("grep -q '\"notifySelf\":true' /tmp/send-log.txt")
+    machine.succeed("grep -q '\"groupId\":\"XS8KGw==\"' /tmp/send-log.txt")
     machine.wait_until_succeeds("grep -q 'From Alice:' /tmp/send-log.txt")
     machine.wait_until_succeeds("grep -q 'From Alice in Friends:' /tmp/send-log.txt")
     machine.wait_until_succeeds("grep -q 'From Alice in Home:' /tmp/send-log.txt")
@@ -108,13 +112,14 @@ pkgs.testers.runNixOSTest {
     machine.succeed("test $(grep -c 'limit is 5 per hour' /tmp/send-log.txt) -eq 1")
     machine.succeed("grep -q 'no longer than 120 seconds' /tmp/send-log.txt")
     machine.wait_until_succeeds("test $(grep -c '^CALL:' /tmp/send-log.txt) -eq 10", timeout=30)
+    machine.succeed("test $(wc -l < /tmp/signal-cli-daemon-starts.txt) -eq 1")
 
-    # Single-object and newline-delimited JSON receive output are accepted;
-    # typing events are ignored rather than reported as parse failures.
+    # Single-object and newline-delimited receive fixtures arrive as SSE
+    # events; typing events are ignored rather than reported as parse failures.
     machine.wait_until_succeeds("test -f /tmp/single-object-done", timeout=30)
     machine.wait_until_succeeds("test -f /tmp/ndjson-done", timeout=30)
     machine.sleep(1)
-    machine.succeed("! journalctl -u signal-whisper --no-pager | grep -q 'could not parse signal-cli receive output'")
+    machine.succeed("! journalctl -u signal-whisper --no-pager | grep -q 'could not parse signal-cli event'")
 
     # the service logged the transcription and the credentials were loaded
     machine.succeed("journalctl -u signal-whisper --no-pager | grep -q 'transcribing voice note'")
@@ -129,7 +134,8 @@ pkgs.testers.runNixOSTest {
     machine.systemctl("restart", "signal-whisper.service")
     machine.wait_for_unit("signal-whisper.service")
     machine.succeed(
-      "test $(journalctl -u signal-whisper --no-pager | grep -c 'installed account secrets for') -eq 1"
+      "test $(journalctl -u signal-whisper-signal-cli --no-pager | grep -c 'installed account secrets for') -eq 1"
     )
+    machine.succeed("test $(wc -l < /tmp/signal-cli-daemon-starts.txt) -eq 1")
   '';
 }

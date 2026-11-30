@@ -12,18 +12,21 @@ selected group as a normal message.
 ## How it works
 
 ```
-phone voice note ──▶ Signal ──▶ signal-cli receive ──▶ ffmpeg ──▶ whisper ──▶ signal-cli send ──▶ group
-                                    ▲                    │                       │
-                                    │                    └──── transcription ────┘
-                    systemd service (services.signal-whisper)
+phone voice note ──▶ Signal ──▶ signal-cli daemon ──▶ ffmpeg ──▶ whisper ──▶ signal-cli daemon ──▶ group
+                                      │                 │                          ▲
+                                      └── SSE / JSON-RPC┴──── transcription ─────┘
+                            systemd services (signal-whisper-signal-cli and signal-whisper)
 ```
 
-A systemd service loops `signal-cli receive`, converts audio attachments with
-ffmpeg, runs whisper to produce text and sends it to the configured group. The
-service has audio length and rate limits; notes sent or forwarded to the
-selected group bypass them.
-Account secrets are injected into the unit via systemd `LoadCredential` and
-installed into the service data directory once on first start.
+A systemd service starts the `signal-cli` JSON-RPC daemon once. The transcription
+service consumes its local SSE event stream, converts audio attachments with
+ffmpeg, runs whisper to produce text, and sends it to the configured group via
+JSON-RPC. The HTTP endpoint is bound to loopback only. The service has audio
+length and rate limits; notes sent or forwarded to the selected group bypass
+them.
+Account secrets are injected into the daemon unit via systemd `LoadCredential`
+and installed into the data directory once on first start; the transcription
+unit receives only `config.json`.
 
 ## Packages
 
@@ -119,7 +122,7 @@ Set exactly one of `modelName` (a model package name such as `tiny.en`) or
 | `modelName` | – | Name of a model package provided by this flake, e.g. `tiny.en`. |
 | `model` | – | Path to a `ggml-*.bin` whisper model; mutually exclusive with `modelName`. |
 | `whisperPackage` | `pkgs.whisper-cpp` | whisper.cpp binary used for transcription. |
-| `signalCliPackage` | `pkgs.signal-cli` | signal-cli binary used for the receive/send loop. |
+| `signalCliPackage` | `pkgs.signal-cli` | signal-cli binary used by the persistent JSON-RPC daemon. |
 | `dataDir` | `/var/lib/signal-whisper` | Directory holding the service and signal-cli data. |
 | `user` | `signal-whisper` | System user the service runs as. |
 | `language` | `auto` | Language passed to whisper (`auto` lets it guess). |

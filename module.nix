@@ -49,7 +49,7 @@ let
           "${lib.makeBinPath [
             pkgs.coreutils
             pkgs.ffmpeg
-            cfg.signalCliPackage
+            pkgs.curl
             cfg.whisperPackage
           ]}"
         ];
@@ -84,38 +84,33 @@ let
           if ($matches | is-empty) { "" } else { ($matches.0.name? | default "" | str trim) }
         }
 
-        def record-messages [value: any] {
-          if ($value | describe | str starts-with "record") {
-            [$value]
-          } else if (($value | describe | str starts-with "list") or ($value | describe | str starts-with "table")) {
-            ($value | where { |item| $item | describe | str starts-with "record" })
-          } else {
-            []
+        def rpc [cfg: record, method: string, params: record]: any -> any {
+          let request = {
+            jsonrpc: "2.0"
+            id: "signal-whisper"
+            method: $method
+            params: { ...$params, account: $cfg.account }
           }
-        }
-
-        def parse-receive-output [stdout: string] {
-          let parsed = (try { $stdout | from json } catch { null })
-          if $parsed != null {
-            (record-messages $parsed)
-          } else {
-            let messages = ($stdout
-              | lines
-              | each { |line| try { $line | from json } catch { null } }
-              | where { |item| ($item != null) and ($item | describe | str starts-with "record") })
-            if ($messages | is-empty) { null } else { $messages }
+          let response = (try {
+            http post --content-type "application/json" "http://127.0.0.1:8080/api/v1/rpc" $request
+          } catch { null })
+          if $response == null {
+            print -e "signal-whisper: invalid signal-cli RPC response"
+            return null
           }
+          if $response.error? != null {
+            print -e $"signal-whisper: signal-cli RPC error: ($response.error.message? | default $response.error)"
+            return null
+          }
+          $response.result? | default null
         }
 
         def notify-group [cfg: record, body: string] {
-          mut sargs = [send "-g" $cfg.group_b64]
-          if $cfg.notify_self {
-            $sargs = ($sargs | append "--notify-self")
-          }
-          let r = ($body | ^signal-cli -a $cfg.account ...$sargs --message-from-stdin | complete)
-          if $r.exit_code != 0 {
-            print -e $"signal-whisper: failed to notify selected group: ($r.stderr)"
-          }
+          rpc $cfg "send" {
+            groupId: $cfg.group_b64
+            message: $body
+            notifySelf: $cfg.notify_self
+          } | ignore
         }
 
         def notify-block [cfg: record, sender: string, body: string] {
@@ -290,34 +285,32 @@ let
             }
           }
 
-          let groups_out = (^signal-cli -a $cfg.account -o json listGroups | complete)
-          let groups = if $groups_out.exit_code == 0 {
-            (try { $groups_out.stdout | from json } catch { [] })
-          } else { [] }
+          mut groups: any = null
+          while $groups == null {
+            $groups = (rpc $cfg "listGroups" {})
+            if $groups == null { sleep 5sec }
+          }
           let cfg = { ...$cfg groups: $groups }
 
-          print -e $"signal-whisper: starting receive loop \(account=($cfg.account), group=($cfg.send_group)\)"
+          print -e $"signal-whisper: waiting for Signal events \(account=($cfg.account), group=($cfg.send_group)\)"
           loop {
-            let out = (^signal-cli -a $cfg.account -o json receive -t 5 | complete)
-            if $out.exit_code != 0 {
-              print -e $"signal-whisper: signal-cli receive failed: ($out.stderr)"
-              sleep 10sec
-              continue
-            }
-            let stdout = ($out.stdout | str trim)
-            if ($stdout | is-empty) {
-              sleep 10sec
-              continue
-            }
-            let parsed = (parse-receive-output $stdout)
-            if ($parsed == null) {
-              print -e "signal-whisper: could not parse signal-cli receive output"
-              sleep 10sec
-              continue
-            }
-            for m in $parsed {
-              process-msg $m $cfg
-            }
+            let _ = (^curl --silent --show-error --no-buffer --fail --get
+              --data-urlencode $"account=($cfg.account)"
+              "http://127.0.0.1:8080/api/v1/events"
+              | lines
+              | each { |line|
+                  let line = ($line | str trim)
+                  if ($line | str starts-with "data:") {
+                    let payload = ($line | str replace --regex "^data:\\s*" "")
+                    let parsed = (try { $payload | from json } catch { null })
+                    if $parsed == null {
+                      print -e "signal-whisper: could not parse signal-cli event"
+                    } else {
+                      process-msg $parsed $cfg
+                    }
+                  }
+                })
+            print -e "signal-whisper: signal-cli event stream disconnected; reconnecting"
             sleep 10sec
           }
         }
@@ -475,7 +468,7 @@ in
       type = lib.types.package;
       default = pkgs.signal-cli;
       defaultText = "pkgs.signal-cli";
-      description = "signal-cli binary to use for the Signal receive/send loop.";
+      description = "signal-cli binary used by the persistent JSON-RPC daemon.";
     };
 
     language = lib.mkOption {
@@ -615,10 +608,10 @@ in
 
     systemd.services.signal-whisper = {
       description = "Signal voice note transcription";
-      after = [ "network-online.target" ];
+      after = [ "network-online.target" "signal-whisper-signal-cli.service" ];
+      requires = [ "signal-whisper-signal-cli.service" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
-      preStart = lib.mkIf secretsProvided "${installSecrets}/bin/signal-whisper-install-secrets";
       serviceConfig = {
         Type = "simple";
         User = cfg.user;
@@ -633,8 +626,30 @@ in
           "SIGNAL_WHISPER_NOTIFY_SELF=${if cfg.notifySelf then "1" else "0"}"
           "SIGNAL_WHISPER_TRANSCRIBE_OWN_MESSAGES=${if cfg.transcribeOwnMessages then "1" else "0"}"
           "SIGNAL_WHISPER_MAX_AUDIO_SECONDS=${toString cfg.maxAudioLengthSeconds}"
-          "SIGNAL_WHISPER_ACCOUNT_DB_FILE=${cfg.secrets.accountDbFile}"
+        ];
+        WorkingDirectory = cfg.dataDir;
+        LoadCredential = lib.mkIf secretsProvided [
+          "config.json:${cfg.secrets.configFile}"
+        ];
+        ExecStart = "${script}/bin/signal-whisper";
+      };
+    };
 
+    systemd.services.signal-whisper-signal-cli = {
+      description = "signal-cli JSON-RPC daemon for signal-whisper";
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      wantedBy = [ "multi-user.target" ];
+      preStart = lib.mkIf secretsProvided "${installSecrets}/bin/signal-whisper-install-secrets";
+      serviceConfig = {
+        Type = "simple";
+        User = cfg.user;
+        Group = cfg.group;
+        Restart = "on-failure";
+        RestartSec = 15;
+        Environment = [
+          "HOME=${cfg.dataDir}"
+          "SIGNAL_WHISPER_ACCOUNT_DB_FILE=${cfg.secrets.accountDbFile}"
         ];
         WorkingDirectory = cfg.dataDir;
         LoadCredential = lib.mkIf secretsProvided [
@@ -642,7 +657,7 @@ in
           "config.json:${cfg.secrets.configFile}"
           "account:${cfg.secrets.accountFile}"
         ];
-        ExecStart = "${script}/bin/signal-whisper";
+        ExecStart = "${cfg.signalCliPackage}/bin/signal-cli daemon --http=127.0.0.1:8080";
       };
     };
   };
